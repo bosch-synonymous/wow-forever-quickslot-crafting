@@ -8,7 +8,7 @@ function print(text) table.insert(messages, text) end
 local methods = {}
 for name in ("SetSize SetPoint SetAllPoints SetFrameStrata SetColorTexture SetTexCoord SetHighlightTexture " ..
     "SetMovable SetClampedToScreen ClearAllPoints RegisterForDrag RegisterForClicks StartMoving " ..
-    "StopMovingOrSizing SetOwner AddLine EnableMouse SetMaxLetters SetJustifyH HighlightText"):gmatch("%S+") do
+    "StopMovingOrSizing SetOwner AddLine SetMaxLetters SetJustifyH HighlightText"):gmatch("%S+") do
     methods[name] = function() end
 end
 function methods:SetScript(key, fn) self.scripts[key] = fn end
@@ -29,6 +29,7 @@ function methods:SetText(text) self.text = text end
 function methods:SetTexture(t) self.texture = t end
 function methods:SetDesaturated(d) self.gray = d end
 function methods:SetAlpha(a) self.alpha = a end
+function methods:EnableMouse(enabled) self.mouseEnabled = enabled end
 function methods:SetShown(s) self.shown = s end
 function methods:Show() self.shown = true end
 function methods:Hide() self.shown = false end
@@ -70,6 +71,8 @@ local combat, shift, alt, cursor, changing, foreign
 function InCombatLockdown() return combat end
 function IsShiftKeyDown() return shift end
 function IsAltKeyDown() return alt end
+local mouseDown = false
+function IsMouseButtonDown() return mouseDown end
 function GetCursorInfo() return cursor end
 local secret = {}
 function issecretvalue(v) return v == secret end
@@ -108,9 +111,8 @@ local function info(id)
     return {recipeID = id, learned = true, disabled = false, supportsQualities = false}
 end
 C_TradeSkillUI = {
-    GetBaseProfessionInfo = function()
-        if active then return {professionID=active} end
-    end,
+    GetBaseProfessionInfo = function() return {professionID=active or 0} end,
+    GetRecipeInfo = info,
     GetTradeSkillLineForRecipe = function(id) return 999, "ignored", id == 104 and 185 or 197 end,
     GetRemainingRecasts = function() return recasts end,
     IsTradeSkillReady = function() return active ~= nil and not pending end,
@@ -328,15 +330,19 @@ check(messages[#messages]:find("page open, shortcut x1, craft start observed"), 
 
 -- Exercise the shared Blizzard entry points with synthetic recipes. Profession
 -- names are test labels only, never passed to the addon or used as a lookup.
-local recipeType, outputID, materials, name, icon
+local recipeType, outputID, materials, name, icon, editingID
+local schematics = {}
 C_TradeSkillUI.GetRecipeSchematic = function(id, recraft)
     assert(recraft == false)
+    if id ~= editingID then return schematics[id] end
     return { recipeID = id, recipeType = recipeType, outputItemID = outputID,
         name = name, icon = icon, isRecraft = false, reagentSlotSchematics = materials }
 end
 function row:GetElementData() return self.node end
 local function assign(index, id, kind, result, inputs, title)
+    editingID = id
     recipeType, outputID, materials, name, icon = kind, result, inputs, title, 5000 + id
+    schematics[id] = C_TradeSkillUI.GetRecipeSchematic(id, false)
     row.node = {data = {recipeInfo = info(id)}}
     box.initialize(row)
     drag(row, frames[index + 3])
@@ -550,9 +556,53 @@ cursor = nil
 event("CURSOR_CHANGED")
 combat = true
 event("PLAYER_REGEN_DISABLED")
-check(not pin.shown and not events:GetScript("OnUpdate"), "combat suspends pins")
+check(pin.shown and pin.icon.gray and pin.icon.alpha == 0.35 and pin.count.text == "4",
+    "combat dims the pin and keeps the craft count readable")
+check(frames[5].shown and frames[5].icon.gray and frames[5].icon.alpha == 0.35,
+    "combat also dims the separate bar")
+check(pin.mouseEnabled == false and frames[5].mouseEnabled == false and native.mouseEnabled == nil,
+    "combat makes only the addon buttons click-through")
+check(not events:GetScript("OnUpdate"), "combat still suspends layout polling")
+local combatCalls, combatLoads, combatOpens = #calls, #loads, #opens
+pin:run("OnMouseDown", "LeftButton")
+pin:run("OnClick", "LeftButton")
+pin:run("OnClick", "RightButton")
+shift = true
+drag(pin, frame())
+shift = false
+check(#calls == combatCalls and #loads == combatLoads and #opens == combatOpens and db.pins[37],
+    "combat cannot load, craft, open or remove a recipe")
+bags[2589] = 6
+event("BAG_UPDATE_DELAYED")
+check(pin.count.text == "3" and pin.icon.gray and frames[5].count.text == "3" and frames[5].icon.gray,
+    "bag changes update both counts without brightening combat icons")
+native.action = 49
+event("ACTIONBAR_PAGE_CHANGED")
+check(not pin.shown, "combat respects action pages")
+native.action, occupied = 37, true
+event("ACTIONBAR_SLOT_CHANGED", 37)
+check(not pin.shown, "a real action still takes priority during combat")
+occupied = secret
+event("ACTIONBAR_SLOT_CHANGED", 37)
+check(not pin.shown, "never cover a slot whose occupancy is restricted in combat")
+occupied = false
+event("ACTIONBAR_SLOT_CHANGED", 37)
+check(pin.shown and pin.icon.gray and not pin.mouseEnabled, "returning combat pin is still dim and inert")
+bags[2589] = 9
 combat = false
 event("PLAYER_REGEN_ENABLED")
+check(pin.shown and not pin.icon.gray and pin.icon.alpha == 1 and pin.mouseEnabled
+    and not frames[5].icon.gray and frames[5].mouseEnabled and pin.count.text == "4",
+    "combat exit restores interaction and recalculates availability")
+combat = true
+event("PLAYER_REGEN_DISABLED")
+bags[2589] = 1
+combat = false
+event("PLAYER_REGEN_ENABLED")
+check(pin.shown and pin.icon.gray and pin.mouseEnabled and pin.count.text == "0",
+    "an actual shortage stays dim after combat")
+bags[2589] = 9
+event("BAG_UPDATE_DELAYED")
 native.scale = 1
 events:run("OnUpdate", 0.21)
 check(pin.shown and pin.width == 72 and #frames == 9, "follows layout and reuses overlay")
@@ -567,6 +617,11 @@ occupied = false
 check(recipes.load(db) == db, "accept saved pins alongside existing slots")
 SlashCmdList.QUICKSLOTCRAFTING("bar off")
 check(pin.shown and not frames[2].shown, "hiding recipe bar leaves pin visible")
+combat = true
+event("PLAYER_REGEN_DISABLED")
+check(pin.shown and pin.icon.gray and not frames[2].shown, "combat keeps the optional bar setting")
+combat = false
+event("PLAYER_REGEN_ENABLED")
 frames = {}
 ProfessionsFrame = nil
 Settings = nil
@@ -576,6 +631,182 @@ event("ADDON_LOADED", addon)
 pin = frames[9]
 check(pin.shown and pin.count.text == "4", "restores before professions UI loads")
 check(not frames[2].shown and not db.showBar, "hidden bar survives reload without Settings")
+do
+    -- The first profession after reload can finish loading between mouse entry
+    -- and release. No game event or timer may stand in for the player's click.
+    local loadsBefore, craftsBefore, opensBefore = #loads, #calls, #opens
+    local normalOpen, normalInfo = C_TradeSkillUI.OpenTradeSkill, C_TradeSkillUI.GetBaseProfessionInfo
+    local professions = Professions
+    Professions = nil
+    local function no() return false end
+    C_TradeSkillUI.IsTradeSkillLinked, C_TradeSkillUI.IsTradeSkillGuild = no, no
+    C_TradeSkillUI.IsTradeSkillGuildMember, C_TradeSkillUI.IsNPCCrafting = no, no
+    pin:run("OnEnter", false)
+    shift = true
+    pin:run("OnEnter", true)
+    shift, mouseDown = false, true
+    pin:run("OnEnter", true)
+    mouseDown, combat = false, true
+    pin:run("OnEnter", true)
+    combat, cast = false, "Other spell"
+    pin:run("OnEnter", true)
+    cast, active = nil, 185
+    pin:run("OnEnter", true)
+    check(active == 185 and #loads == loadsBefore, "motion never displaces another profession")
+    active = nil
+    bags[2589] = 1
+    pin:run("OnEnter", true)
+    bags[2589] = 9
+    check(#loads == loadsBefore, "no load under a stationary cursor, while busy, on drag or on shortage")
+    C_TradeSkillUI.OpenTradeSkill = function(skill)
+        pending = true
+        return normalOpen(skill)
+    end
+    pin:run("OnEnter", true)
+    check(active == 197 and #loads == loadsBefore+1 and #calls == craftsBefore and displays == 0
+        and #opens == opensBefore and not ProfessionsFrame, "real mouse entry prepares a cold profession only")
+    pin:run("OnLeave")
+    pin:run("OnEnter", true)
+    C_TradeSkillUI.GetBaseProfessionInfo = function() return {professionID=0} end
+    pin:run("OnMouseDown", "LeftButton")
+    check(#loads == loadsBefore+1, "press does not restart a pending first load")
+    C_TradeSkillUI.GetBaseProfessionInfo = normalInfo
+    pending = false
+    event("TRADE_SKILL_LIST_UPDATE")
+    check(#calls == craftsBefore, "readiness alone never crafts")
+    pin:run("OnClick", "LeftButton")
+    check(#calls == craftsBefore+1 and #loads == loadsBefore+1 and calls[#calls][1] == 2963
+        and displays == 0 and #opens == opensBefore, "one click after reload crafts once without a window")
+    C_TradeSkillUI.OpenTradeSkill = normalOpen
+    cleanup[#cleanup]()
+    pin:run("OnEnter", true)
+    check(not active and #loads == loadsBefore+1, "no repeated loads from crossing the same profession")
+    local function reloadBar()
+        frames = {}
+        loadAddon(chunks, addon, recipes)
+        events = frames[1]
+        event("ADDON_LOADED", addon)
+        SlashCmdList.QUICKSLOTCRAFTING("bar on")
+        return frames[5]
+    end
+    local shortcut = reloadBar()
+    shortcut:run("OnEnter", true)
+    check(active == 197 and #calls == craftsBefore+1, "separate bar also prepares without crafting")
+    shortcut:run("OnLeave")
+    cleanup[#cleanup]()
+    check(not active and #calls == craftsBefore+1, "hover alone expires without crafting")
+
+    shortcut = reloadBar()
+    local blockedHovers = 0
+    C_TradeSkillUI.OpenTradeSkill = function()
+        blockedHovers = blockedHovers + 1
+        event("ADDON_ACTION_BLOCKED", addon)
+        return true
+    end
+    shortcut:run("OnEnter", true)
+    shortcut:run("OnLeave")
+    shortcut:run("OnEnter", true)
+    check(blockedHovers == 1 and not active and #calls == craftsBefore+1
+        and route:IsEventRegistered("TRADE_SKILL_SHOW"), "refused hover is not repeated")
+    C_TradeSkillUI.OpenTradeSkill = normalOpen
+    pending = true
+    shortcut:run("OnMouseDown", "LeftButton")
+    shortcut:run("OnClick", "LeftButton")
+    SlashCmdList.QUICKSLOTCRAFTING("")
+    check(active == 197 and #calls == craftsBefore+1 and messages[#messages]:find("Hover loading disabled"),
+        "a slow click after a refused hover reports the cause")
+    pending = false
+    event("TRADE_SKILL_LIST_UPDATE")
+    check(#calls == craftsBefore+1, "finishing a late load never submits the missed click")
+    shortcut:run("OnMouseDown", "LeftButton")
+    shortcut:run("OnClick", "LeftButton")
+    check(#calls == craftsBefore+2 and #opens == opensBefore and displays == 0,
+        "regular click still works after a refused hover")
+    cleanup[#cleanup]()
+    SlashCmdList.QUICKSLOTCRAFTING("bar off")
+    Professions = professions
+end
+-- A hover can expose Tailoring's ID before the first recipe list is ready.
+-- Exercise the reported wool shortcut with a provisional source counter.
+do
+    local api, saved = C_TradeSkillUI, db.pins[37].recipe
+    local baseInfo, schematic = api.GetBaseProfessionInfo, api.GetRecipeSchematic
+    local counter, startLoads, startCalls, startCloses = 0, #loads, #calls, closes
+    local function woolClick()
+        pin:run("OnMouseDown", "LeftButton")
+        pin:run("OnClick", "LeftButton")
+    end
+    local function hoverAfterReload()
+        frames = {}
+        loadAddon(chunks, addon, recipes)
+        events = frames[1]
+        event("ADDON_LOADED", addon)
+        pin = frames[9]
+        pending = true
+        pin:run("OnEnter", true)
+    end
+    api.GetBaseProfessionInfo = function() return {professionID=active or 0, sourceCounter=counter} end
+    api.GetRecipeSchematic = function(id)
+        if id ~= 2964 then return schematic(id, false) end
+        return {recipeID=2964, recipeType=1, outputItemID=2997, name="Bolt of Woolen Cloth",
+            icon=0, reagentSlotSchematics={ingredient(2592, 3)}}
+    end
+    bags[2592] = 12
+    db.pins[37].recipe = {id=2964, skillLine=197, name="Bolt of Woolen Cloth", kind="item",
+        output=2997, icon=134400, cost={[2592]=3}}
+    hoverAfterReload()
+    check(active == 197 and #loads == startLoads+1, "hover starts loading Tailoring for wool")
+    counter, pending = 1, false
+    event("TRADE_SKILL_LIST_UPDATE")
+    woolClick()
+    SlashCmdList.QUICKSLOTCRAFTING("")
+    check(#calls == startCalls+1 and calls[#calls][1] == 2964 and #loads == startLoads+1,
+        "first wool click uses the finished hover load: " .. messages[#messages])
+    cleanup[#cleanup]()
+    check(not active and closes == startCloses+1, "finished hover load closes normally")
+    -- The list can also arrive during the mouse press, with no prior list event.
+    hoverAfterReload()
+    pin:run("OnMouseDown", "LeftButton")
+    pending, counter = false, 2
+    pin:run("OnClick", "LeftButton")
+    check(#calls == startCalls+2 and #loads == startLoads+2 and displays == 0,
+        "first ready source can arrive between mouse press and release")
+    cleanup[#cleanup]()
+    check(not active and closes == startCloses+2, "release-time identity protects cleanup")
+    hoverAfterReload()
+    active = 185
+    pin:run("OnMouseDown", "LeftButton")
+    active, pending, counter = 197, false, 3
+    pin:run("OnClick", "LeftButton")
+    check(#calls == startCalls+3 and #loads == startLoads+3, "a provisional skill ID is rechecked at release")
+    counter = 4
+    woolClick()
+    cleanup[#cleanup]()
+    check(#calls == startCalls+4 and #loads == startLoads+3 and active == 197 and closes == startCloses+2,
+        "a replaced local Tailoring list can be used but the old timer cannot close it")
+    active = nil
+    event("TRADE_SKILL_CLOSE")
+    db.pins[37].recipe = saved
+    api.GetBaseProfessionInfo, api.GetRecipeSchematic = baseInfo, schematic
+end
+-- Reload afresh for saved-cost checks, before anything has validated this slot.
+frames = {}
+loadAddon(chunks, addon, recipes)
+events = frames[1]
+event("ADDON_LOADED", addon)
+pin = frames[9]
+local cached = db.pins[37].recipe
+cached.cost = {[2589] = 12}
+active, foreign = 197, true
+event("TRADE_SKILL_LIST_UPDATE")
+check(cached.cost[2589] == 12, "external list cannot update saved costs")
+foreign, pending = false, true
+event("TRADE_SKILL_LIST_UPDATE")
+check(cached.cost[2589] == 12, "wait for the matching profession to finish loading")
+pending = false
+event("TRADE_SKILL_LIST_UPDATE")
+check(cached.cost[2589] == 2 and pin.count.text == "4", "refresh a stale shortage from the local list")
+active = nil
 shift = true
 drag(pin, frame())
 shift = false
@@ -701,11 +932,20 @@ C_TradeSkillUI.HasNoReagentCost = function() return true end
 slot:run("OnClick", "LeftButton")
 check(not dialog.shown and #calls == before, "no reagent cost cannot batch")
 C_TradeSkillUI.HasNoReagentCost = function() return false end
-C_TradeSkillUI.GetRecipeInfo = function() return {canCreateMultiple=false} end
+C_TradeSkillUI.GetRecipeInfo = function(id)
+    local data = info(id)
+    data.canCreateMultiple = false
+    return data
+end
 slot:run("OnClick", "LeftButton")
 check(not dialog.shown and #calls == before, "legacy shortcut respects live single craft flag")
-C_TradeSkillUI.GetRecipeInfo = function() return nil end
+C_TradeSkillUI.GetRecipeInfo = function(id)
+    local data = info(id)
+    data.canCreateMultiple = true
+    return data
+end
 slot:run("OnClick", "LeftButton")
+check(dialog.shown and db.pins[37].recipe.canCreateMultiple, "live batch support refreshes both bars")
 slot:run("OnDragStart", "LeftButton")
 frames[8]:run("OnUpdate", 0.1)
 check(not dialog.shown and frames[8].shown and not frames[8].plus.shown,
@@ -854,4 +1094,216 @@ pin:run("OnClick", "LeftButton")
 check(#calls == before+1 and noWindow(), "recheck materials after the press")
 pin:run("OnClick", "RightButton")
 check(not active and #opens == priorOpens+1 and opens[#opens] == 2963, "right click releases background and opens explicitly")
+
+-- A cleanup retry must keep its ownership but never retry a craft.
+local api = C_TradeSkillUI
+local getSource, closeSkill = api.GetBaseProfessionInfo, api.CloseTradeSkill
+bags[2589] = 12
+event("BAG_UPDATE_DELAYED")
+before = #calls
+left()
+api.CloseTradeSkill = function() error("transient close error") end
+expire()
+check(active == 197, "failed close leaves the skill loaded")
+api.CloseTradeSkill = function() end
+expire()
+api.CloseTradeSkill = closeSkill
+expire()
+check(not active and #calls == before+1, "retry after thrown and silently ignored close")
+left()
+api.GetBaseProfessionInfo = function() error("transient read error") end
+expire()
+api.GetBaseProfessionInfo = getSource
+expire()
+check(not active and #calls == before+2, "unreadable source at expiry retains ownership")
+left()
+api.CloseTradeSkill = function() error("transient close error") end
+expire()
+api.CloseTradeSkill = closeSkill
+page:Show()
+event("TRADE_SKILL_SHOW")
+expire()
+check(active == 197 and page.shown, "a player opening the profession cancels a scheduled retry")
+page:Hide()
+active = nil
+event("TRADE_SKILL_CLOSE")
+priorLoads = #loads
+active = 185
+before = #calls
+left()
+SlashCmdList.QUICKSLOTCRAFTING("")
+check(#calls == before and #loads == priorLoads and active == 185
+    and messages[#messages]:find("active skill 185"), "diagnostic identifies a real profession mismatch")
+for _, read in ipairs({function() error("unavailable") end, function() return secret end,
+    function() return {professionID=secret} end, function() return nil end}) do
+    api.GetBaseProfessionInfo = read
+    left()
+    check(#loads == priorLoads and active == 185, "unknown skill must not replace an existing profession")
+end
+active = nil
+local counter = 12
+api.GetBaseProfessionInfo = function() return {professionID=active or 0, sourceCounter=counter} end
+left()
+counter = 13
+event("TRADE_SKILL_DATA_SOURCE_CHANGING")
+expire()
+check(active == 197, "a changed source with the same profession is left alone")
+do
+    local startCalls, startLoads, startCloses, scheduled = #calls, #loads, closes, #cleanup
+    foreign = true
+    left()
+    check(#calls == startCalls and messages[#messages]:find("your own profession"),
+        "same skill in a linked profession cannot craft")
+    foreign = false
+    left()
+    check(#calls == startCalls+1 and #loads == startLoads and #cleanup == scheduled,
+        "use an already loaded local skill without opening or scheduling cleanup")
+    shift = true
+    left()
+    confirm(2)
+    check(#calls == startCalls+2 and calls[#calls][2] == 2, "existing local skill supports batches")
+    left()
+    counter = 14
+    confirm(2)
+    check(#calls == startCalls+2, "do not submit a batch after the existing source changes")
+    shift = false
+    pin:run("OnMouseDown", "LeftButton")
+    event("TRADE_SKILL_CLOSE")
+    pin:run("OnClick", "LeftButton")
+    check(#calls == startCalls+2, "even an identical reopened source invalidates the old press")
+    expire()
+    check(closes == startCloses and active == 197, "never close a reused local profession")
+end
+active = nil
+event("TRADE_SKILL_CLOSE")
+api.GetBaseProfessionInfo = getSource
+left()
+local remaining = api.GetRemainingRecasts
+api.GetRemainingRecasts = function() error("unavailable") end
+local scheduled = #cleanup
+expire()
+expire()
+expire()
+check(#cleanup == scheduled+2 and active == 197 and messages[#messages]:find("Could not close"),
+    "persistent read errors stop after two retries with a diagnostic")
+api.GetRemainingRecasts = remaining
+before = #calls
+left()
+expire()
+check(not active and #calls == before+1, "next deliberate click recovers after cleanup stopped")
+
+-- Both direct clicks and delayed quantity confirmations check current activity.
+before = #calls
+pin:run("OnMouseDown", "LeftButton")
+cast = "Other spell"
+pin:run("OnClick", "LeftButton")
+check(#calls == before, "cast starting after press prevents submission")
+cast = nil
+shift = true
+left()
+cast = "Other spell"
+confirm(2)
+check(dialog.shown and #calls == before, "cast during selection leaves the picker available")
+cast, recasts = nil, 2
+confirm(2, true)
+check(dialog.shown and #calls == before, "do not interrupt an existing batch")
+recasts = 0
+local channelInfo, targeting = UnitChannelInfo, SpellIsTargeting
+UnitChannelInfo = function() return "Channel" end
+confirm(2)
+check(dialog.shown and #calls == before, "channel started after selection")
+UnitChannelInfo = channelInfo
+SpellIsTargeting = function() return true end
+confirm(2)
+check(dialog.shown and #calls == before, "preserve existing targeting")
+SpellIsTargeting = targeting
+confirm(2, true)
+check(not dialog.shown and #calls == before+1 and calls[#calls][2] == 2, "fresh confirmation submits once")
+shift = false
+expire()
+active = 197
+page:Show()
+event("TRADE_SKILL_SHOW")
+before = #calls
+recasts = 1
+left()
+recasts, cast = 0, "Other spell"
+left()
+cast = nil
+check(#calls == before, "manual window also respects casts and remaining recasts")
+page:Hide()
+active = nil
+event("TRADE_SKILL_CLOSE")
+
+-- A shortcut is a cache. Check live restrictions and costs on both inputs.
+local getInfo, getSchematic = api.GetRecipeInfo, api.GetRecipeSchematic
+for _, field in ipairs({"disabled", "learned", "craftable"}) do
+    shift = true
+    left()
+    api.GetRecipeInfo = function(id)
+        local data = getInfo(id)
+        data[field] = field == "disabled"
+        return data
+    end
+    confirm(2)
+    shift = false
+    left()
+    check(not dialog.shown and #calls == before, "both paths respect live " .. field)
+    api.GetRecipeInfo = getInfo
+end
+api.GetRecipeInfo = function() return nil end
+left()
+api.GetRecipeInfo = getInfo
+api.GetRecipeSchematic = function() error("unavailable") end
+left()
+check(#calls == before and db.pins[37].recipe.cost[2589] == 2, "missing recipe data preserves shortcut")
+local cost = 3
+api.GetRecipeSchematic = function(id)
+    return {recipeID=id, recipeType=1, outputItemID=2996, name="Bolt of Linen Cloth", icon=0,
+        reagentSlotSchematics={ingredient(2589, cost)}}
+end
+shift = true
+left()
+check(dialog.input.max == 4 and pin.count.text == "4" and frames[6].count.text == "4",
+    "changed cost refreshes quantity and both bars")
+cost = 4
+confirm(4)
+check(not dialog.shown and #calls == before and pin.count.text == "3", "cost increase invalidates pending quantity")
+left()
+cost = 3
+confirm(2)
+check(not dialog.shown and #calls == before and pin.count.text == "4",
+    "changed ingredients require a fresh choice even if still affordable")
+api.GetRecipeSchematic = getSchematic
+shift = false
+left()
+expire()
+check(#calls == before+1 and pin.count.text == "6" and not active, "updated price recovers without another drag")
+
+-- A synchronous block is authoritative even when the protected call returned true.
+before = #calls
+for _, name in ipairs({"ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN"}) do
+    api.OpenTradeSkill = function()
+        event(name, addon)
+        return true
+    end
+    left()
+    SlashCmdList.QUICKSLOTCRAFTING("")
+    check(#calls == before and messages[#messages]:find("blocked the profession load")
+        and route:IsEventRegistered("TRADE_SKILL_SHOW"), "identify " .. name .. " on load")
+end
+api.OpenTradeSkill = function(skill)
+    event("ADDON_ACTION_BLOCKED", "OtherAddon")
+    return oldOpen(skill)
+end
+left()
+expire()
+check(#calls == before+1 and not active, "ignore unrelated load block")
+api.OpenTradeSkill = oldOpen
+route.RegisterEvent = function() return false end
+left()
+check(active == 197 and #calls == before+1 and messages[#messages]:find("/reload"),
+    "registration failure stops submission and reports reload")
+expire()
+check(not active, "a successful load is cleaned up even when restoration failed")
 report(checks .. " checks passed on " .. _VERSION)

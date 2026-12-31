@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.11
+
+- Fixed a false ‘Another profession is active’ warning when the first recipe list finishes loading after a reload. Shortcuts can also use an already loaded local profession without closing it.
+
+## 0.1.10
+
+- After login or /reload, moving the mouse onto a shortcut can start loading its profession before the first click. Only a click can start crafting. If loading takes longer, hold the button briefly before releasing it.
+
+## 0.1.9
+
+- Crafting shortcuts on both bars stay visible and dim during combat. Counts still update, and the shortcuts ignore clicks until combat ends.
+
+## 0.1.8
+
+- Shortcuts recheck recipe availability and material costs before crafting, including when you confirm a quantity.
+- If you start another cast, batch or targeting action, the quantity box waits for you to confirm again.
+- Background professions recover from temporary errors during cleanup. A blocked profession load now has its own message in `/qsc`.
+
 ## 0.1.7
 
 - Shift-left-click now brings up a crafting quantity box on both bars. Choose a number and click Craft or press Enter. Escape and Cancel dismiss it.

@@ -5,7 +5,7 @@
 ## X-Flavor: Forever
 ## IconTexture: Interface\AddOns\QuickslotCrafting\Icon.tga
 ## Notes: Drag recipes onto empty action buttons. Use /qsc bar to toggle the separate recipe bar.
-## Version: 0.1.7
+## Version: 0.1.11
 ## SavedVariablesPerCharacter: QuickslotCraftingDB
 
 Recipes.lua

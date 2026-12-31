@@ -1,6 +1,6 @@
 # Quickslot Crafting
 
-Version 0.1.7 for WoW Forever.
+Version 0.1.11 for WoW Forever.
 
 I don't know about anyone else, but I quickly got real sick of opening the profession window every time I wanted to make a bolt of fabric or a couple of pieces of leather. Not being able to add these to actionbars feels like a real design gap.
 

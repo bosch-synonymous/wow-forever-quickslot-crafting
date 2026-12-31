@@ -113,10 +113,9 @@ function recipes.rowInfo(row)
     return info
 end
 
-local function professionID(getInfo, ...)
-    if not getInfo then return end
-    local ok, info = pcall(getInfo, ...)
-    if not ok or not readable(info) then return end
+local function professionID(info)
+    if not readable(info) then return end
+    if not public(info.parentProfessionID) then return end
     if integer(info.parentProfessionID, 1) then return info.parentProfessionID end
     if integer(info.professionID, 1) then return info.professionID end
 end
@@ -129,12 +128,23 @@ function recipes.profession(recipe)
         if ok and integer(parent, 1) then return parent end
         if ok and integer(line, 1) then return line end
     end
-    return professionID(C_TradeSkillUI.GetProfessionInfoByRecipeID, recipe.id)
+    local ok, info = pcall(C_TradeSkillUI.GetProfessionInfoByRecipeID, recipe.id)
+    if ok then return professionID(info) end
 end
 
+-- An unreadable source is not evidence that the player has no profession open.
 function recipes.activeProfession()
-    return professionID(C_TradeSkillUI.GetBaseProfessionInfo)
+    local ok, info = pcall(C_TradeSkillUI.GetBaseProfessionInfo)
+    if not ok or not readable(info) or not public(info.parentProfessionID)
+        or not integer(info.professionID, 0) then return nil, false end
+    local skill = professionID(info)
+    if not skill then return nil, true end
+    if not public(info.sourceCounter) then return nil, false end
+    return skill, true, integer(info.sourceCounter, 0) and info.sourceCounter or nil
 end
+
+-- Keep validation lifetime separate from the per-character saved recipes.
+local checked = setmetatable({}, {__mode = "k"})
 
 function recipes.capture(info)
     if not readable(info) or not integer(info.recipeID, 1) then return nil, "No recipe ID at drag start." end
@@ -200,9 +210,65 @@ function recipes.capture(info)
     end
     if valid(recipe) then
         recipe.skillLine = recipes.activeProfession() or recipes.profession(recipe)
+        checked[recipe] = true
         return recipe
     end
     return nil, "Incomplete recipe name, output or ingredient data."
+end
+
+local function sameCost(a, b)
+    for item, amount in pairs(a) do
+        if b[item] ~= amount then return false end
+    end
+    for item in pairs(b) do
+        if not a[item] then return false end
+    end
+    return true
+end
+
+-- Only call with the matching local profession ready. Refresh every copy in
+-- place, so a pending click still refers to the original slot assignment.
+function recipes.revalidate(db, recipe)
+    local ok, info = pcall(C_TradeSkillUI.GetRecipeInfo, recipe.id)
+    if not ok or not readable(info) or not public(info.recipeID) or info.recipeID ~= recipe.id then
+        return "Recipe information is unavailable."
+    end
+    if not public(info.craftable) then return "Recipe information is unavailable." end
+    local success, fresh, reason = pcall(recipes.capture, info)
+    if not success then return "Could not read the recipe details." end
+    if not fresh then return reason end
+    local changed = false
+    local function update(saved)
+        if saved.id ~= recipe.id then return end
+        checked[saved] = true
+        if not sameCost(saved.cost, fresh.cost) or (saved.kind or "item") ~= fresh.kind then
+            saved.cost, saved.kind = fresh.cost, fresh.kind
+            changed = true
+        end
+        if fresh.canCreateMultiple ~= nil and saved.canCreateMultiple ~= fresh.canCreateMultiple then
+            saved.canCreateMultiple = fresh.canCreateMultiple
+            changed = true
+        end
+    end
+    for _, saved in pairs(db.slots) do update(saved) end
+    for _, pin in pairs(db.pins) do update(pin.recipe) end
+    if info.craftable == false then return "This recipe cannot be crafted right now.", changed end
+    return nil, changed
+end
+
+-- Refresh saved costs once when this profession becomes available after login.
+-- A click and a confirmation always validate again, even after this pass.
+function recipes.refreshSaved(db, skill)
+    local changed = false
+    local function visit(recipe)
+        if not checked[recipe] and recipes.profession(recipe) == skill then
+            local _, updated = recipes.revalidate(db, recipe)
+            if updated then changed = true end
+        end
+    end
+    for _, recipe in pairs(db.slots) do visit(recipe) end
+    for _, pin in pairs(db.pins) do visit(pin.recipe) end
+    return changed
 end
 
 function recipes.count(recipe)
@@ -216,14 +282,22 @@ function recipes.count(recipe)
     return count
 end
 
-function recipes.canBatch(recipe, loading)
+-- Never skip the first load on the strength of a saved cost from an old build.
+function recipes.shortage(recipe)
+    if not checked[recipe] or not next(recipe.cost) then return end
+    local count = recipes.count(recipe)
+    if not count then return "Bag counts are unavailable." end
+    if count < 1 then return "Not enough materials in your bags." end
+end
+
+function recipes.canBatch(recipe, mode)
     if recipe.kind == "enchant" or recipe.kind == "choose" or not next(recipe.cost)
         or recipe.canCreateMultiple == false then return false end
     -- The player can choose a quantity during loading. Check live restrictions on confirmation.
-    if loading then return true end
+    if mode == "loading" then return true end
     -- Older shortcuts predate the batch flag. Respect an explicit live restriction
     -- when the client has recipe data, even if the shortcut was saved earlier.
-    if C_TradeSkillUI.GetRecipeInfo then
+    if mode == "tooltip" and C_TradeSkillUI.GetRecipeInfo then
         local ok, info = pcall(C_TradeSkillUI.GetRecipeInfo, recipe.id)
         if not ok or not public(info) then return false end
         if info ~= nil and (not readable(info) or not public(info.canCreateMultiple)

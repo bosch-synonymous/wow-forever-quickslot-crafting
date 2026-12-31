@@ -5,7 +5,7 @@ if not recipes.prepare then
 end
 local events = CreateFrame("Frame")
 local db, bar, page, ghost, dragging, last, hintShown, dragFailure
-local version = "0.1.7"
+local version = "0.1.11"
 local slots, hooked, pins = {}, {}, {}
 local refreshPins, lastDrop, picker, dialog, showPicker, submitting
 
@@ -32,9 +32,14 @@ end
 
 local function paint(button, recipe)
     local count = recipes.count(recipe)
+    local combat = InCombatLockdown()
+    local dim = combat or count == 0
+    -- Leave native action buttons untouched and let clicks pass through in combat.
+    if combat then button.press = nil end
+    button:EnableMouse(not combat)
     button.icon:SetTexture(recipes.icon(recipe))
-    button.icon:SetDesaturated(count == 0)
-    button.icon:SetAlpha(count == 0 and 0.35 or 1)
+    button.icon:SetDesaturated(dim)
+    button.icon:SetAlpha(dim and 0.35 or 1)
     button.count:SetText(countLabel(recipe, count))
 end
 
@@ -49,7 +54,7 @@ local function emptyAction(target)
 end
 
 local function pinsAllowed()
-    return not InCombatLockdown() and not cursorKind()
+    return not cursorKind()
         and not (EditModeManagerFrame and EditModeManagerFrame:IsShown())
         and not (KeybindFrames_InQuickKeybindMode and KeybindFrames_InQuickKeybindMode())
 end
@@ -111,16 +116,22 @@ end
 local function press(button, mouse)
     button.press = nil
     if mouse ~= "LeftButton" or IsShiftKeyDown() or InCombatLockdown() or dragging or cursorKind()
-        or C_TradeSkillUI.IsDataSourceChanging() or (editing() and not Professions.InLocalCraftingMode()) then return end
+        or recipes.sourceChanging() ~= false or (editing() and not Professions.InLocalCraftingMode()) then return end
     local recipe = assigned(button)
     if not recipe or recipe.kind == "choose" then return end
-    if next(recipe.cost) and (recipes.count(recipe) or 0) < 1 then return end
+    if not editing() and recipes.shortage(recipe) then return end
     button.press = recipes.prepare(recipe)
+end
+
+local function refused(session, reason)
+    last, lastDrop, dragFailure = session, nil, nil
+    session.state = reason
+    message(reason)
 end
 
 local function requestCraft(button, recipe, quantity, session)
     if InCombatLockdown() or dragging or cursorKind() or assigned(button) ~= recipe then return end
-    if C_TradeSkillUI.IsDataSourceChanging() or (editing() and not Professions.InLocalCraftingMode()) then
+    if recipes.sourceChanging() ~= false or (editing() and not Professions.InLocalCraftingMode()) then
         last, lastDrop, dragFailure = {recipe = recipe, open = editing(), state = "profession unavailable or loading"}, nil, nil
         message("Click again when your own profession has finished loading.")
         return
@@ -129,37 +140,57 @@ local function requestCraft(button, recipe, quantity, session)
         message("Right-click to choose the inputs for " .. recipe.name .. ".")
         return
     end
-    local count = recipes.count(recipe)
-    if next(recipe.cost) and (not count or count < (quantity or 1)) then
-        refresh()
-        message(count and "Not enough materials in your bags." or "Bag counts are unavailable.")
-        return
-    end
     if not quantity and StackSplitFrame and StackSplitFrame:IsShown() then
         message("Finish the open quantity selection first.")
         return
     end
-    session = session or recipes.prepare(recipe)
-    local loading = not recipes.ready(session)
-    if loading and (quantity or not session.token) then
-        last, lastDrop, dragFailure = session, nil, nil
-        session.state = session.error or (session.open and "Different profession. Right-click to view this recipe."
-            or "Profession not ready. Click the shortcut again.")
-        message(session.state)
+    local shortage = not session and not editing() and recipes.shortage(recipe)
+    if shortage then
+        refresh()
+        message(shortage)
         return
     end
-    if quantity ~= 1 and not recipes.canBatch(recipe, loading) then
+    session = session or recipes.prepare(recipe)
+    local ready, unavailable = recipes.ready(session)
+    if not ready and (unavailable or quantity or not session.token) then
+        refused(session, session.error or unavailable or (session.open and "Different profession. Right-click to view this recipe."
+            or "Profession not ready. Hold the shortcut briefly, then release."))
+        return
+    end
+    if ready then
+        local reason, changed = recipes.revalidate(db, recipe)
+        if changed then refresh() end
+        if reason then return refused(session, reason) end
+        if recipe.kind == "choose" then
+            return refused(session, "Right-click to choose the inputs for " .. recipe.name .. ".")
+        end
+        if session.cost and session.cost ~= recipe.cost then
+            return refused(session, "Materials changed. Shift-left-click to choose a quantity again.")
+        end
+    end
+    local count = recipes.count(recipe)
+    if next(recipe.cost) and (not count or count < (quantity or 1)) then
+        refresh()
+        refused(session, count and "Not enough materials in your bags." or "Bag counts are unavailable.")
+        return
+    end
+    if quantity ~= 1 and not recipes.canBatch(recipe, ready and "ready" or "loading") then
         message("Batch crafting is unavailable for this recipe. Left-click to craft once.")
         return
     end
     if not quantity then
-        session.button, session.maximum = button, count
+        session.button, session.maximum, session.cost = button, count, recipe.cost
         showPicker(session)
         return
     end
     -- As in Blizzard's CreateInternal, an enchant without an allocated target uses
     -- CraftRecipe. The player picks the item and handles replacement prompts.
     if InCombatLockdown() or dragging or cursorKind() or assigned(button) ~= recipe then return end
+    local conflict = recipes.craftConflict()
+    if conflict then
+        refused(session, conflict)
+        return "retry"
+    end
     recipes.craftRequested(session)
     local attempt = { recipe = recipe, skill = session.skill, open = session.open, quantity = quantity,
         input = session.input or "shortcut", state = "waiting for craft start", waiting = true }
@@ -260,8 +291,10 @@ showPicker = function(session)
         end
         -- Consume this confirmation once, while the player's control is still visible.
         session.input = source == input and "Enter" or "Craft button"
-        requestCraft(session.button, session.recipe, amount, session)
-        if picker == session then closePicker() end
+        local result = requestCraft(session.button, session.recipe, amount, session)
+        if picker == session then
+            if result == "retry" then session.input = nil else closePicker() end
+        end
     end
     dialog.craft:SetScript("OnClick", confirm)
     input:SetScript("OnEnterPressed", confirm)
@@ -294,9 +327,17 @@ local function click(button, mouse)
     end
 end
 
-local function tooltip(button)
+local function tooltip(button, motion)
     local recipe = assigned(button)
     if button.pinID and not recipe then return end
+    -- OnEnter also fires when the UI appears under a stationary mouse.
+    -- Only actual movement over an available recipe can start a first load.
+    if motion == true and recipe and recipe.kind ~= "choose" and not InCombatLockdown()
+        and not dragging and not picker and not IsShiftKeyDown() and not IsAltKeyDown()
+        and not IsMouseButtonDown() and not cursorKind() and recipes.sourceChanging() == false
+        and (not next(recipe.cost) or (recipes.count(recipe) or 0) > 0) then
+        recipes.prepare(recipe, true)
+    end
     GameTooltip:SetOwner(button, "ANCHOR_RIGHT")
     GameTooltip:SetText(recipe and recipe.name or "Quickslot Crafting")
     if recipe then
@@ -308,7 +349,7 @@ local function tooltip(button)
             end
             GameTooltip:AddLine(recipe.kind == "enchant" and "Left-click, then choose an item to enchant."
                 or "Left-click to craft once")
-            if recipes.canBatch(recipe) then GameTooltip:AddLine("Shift-left-click to choose quantity") end
+            if recipes.canBatch(recipe, "tooltip") then GameTooltip:AddLine("Shift-left-click to choose quantity") end
             GameTooltip:AddLine("Right-click to open recipe")
         end
     else
@@ -395,7 +436,7 @@ local function drop(source)
 end
 
 local function startDrag(source)
-    if not editing() or cursorKind() or C_TradeSkillUI.IsDataSourceChanging()
+    if not editing() or cursorKind() or recipes.sourceChanging() ~= false
         or not Professions.InLocalCraftingMode() then return end
     closePicker()
     local stage = "reading the recipe row"
@@ -563,14 +604,14 @@ local function followBars(_, delta)
 end
 
 refreshPins = function(repaint)
-    local active = next(db.pins) ~= nil and not InCombatLockdown()
+    local active = next(db.pins) ~= nil
     local allowed = active and pinsAllowed()
     for id, pin in pairs(db.pins) do
         local target = _G[pin.target]
         local shown = allowed and emptyAction(target) == id and alignPin(id, target, repaint)
         if not shown and pins[id] and pins[id]:IsShown() then pins[id]:Hide() end
     end
-    local update = active and followBars or nil
+    local update = active and not InCombatLockdown() and followBars or nil
     if events:GetScript("OnUpdate") ~= update then events:SetScript("OnUpdate", update) end
 end
 
@@ -672,8 +713,10 @@ local function command(arg)
         message(version .. "  " .. lastDrop)
     elseif last then
         local details = last.quantity and (last.input .. " x" .. last.quantity .. ", ") or ""
-        message(("%s  %s (%d), skill %s, crafting page %s, %s%s"):format(version, last.recipe.name,
-            last.recipe.id, last.skill or "?", last.open and "open" or "closed", details, last.state))
+        if last.activeSkill then details = "active skill " .. last.activeSkill .. ", " .. details end
+        local note = last.loadNote and (" " .. last.loadNote) or ""
+        message(("%s  %s (%d), skill %s, crafting page %s, %s%s%s"):format(version, last.recipe.name,
+            last.recipe.id, last.skill or "?", last.open and "open" or "closed", details, last.state, note))
     else
         message(version .. "  Drag a recipe to an empty Blizzard action button. /qsc bar toggles the separate recipe bar. /qsc reset resets its position.")
     end
@@ -682,12 +725,20 @@ end
 events:RegisterEvent("ADDON_LOADED")
 events:SetScript("OnEvent", function(self, event, arg)
     if event == "ADDON_ACTION_BLOCKED" or event == "ADDON_ACTION_FORBIDDEN" then
-        if submitting and (not issecretvalue or not issecretvalue(arg)) and arg == addon then
-            submitting.blocked = true
+        if (not issecretvalue or not issecretvalue(arg)) and arg == addon then
+            if submitting then submitting.blocked = true else recipes.loadBlocked() end
         end
         return
     end
     recipes.professionEvent(event)
+    if event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_LIST_UPDATE" then
+        local skill = recipes.readySource()
+        local changed = skill and recipes.refreshSaved(db, skill)
+        if event == "TRADE_SKILL_LIST_UPDATE" then
+            if changed then refresh() end
+            return
+        end
+    end
     if event == "ADDON_LOADED" then
         if arg == addon then
             db = recipes.load(QuickslotCraftingDB)
@@ -705,7 +756,8 @@ events:SetScript("OnEvent", function(self, event, arg)
                 "ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN",
                 "ACTIONBAR_SLOT_CHANGED", "ACTIONBAR_PAGE_CHANGED", "CURSOR_CHANGED",
                 "UPDATE_BONUS_ACTIONBAR", "UPDATE_OVERRIDE_ACTIONBAR",
-                "TRADE_SKILL_SHOW", "TRADE_SKILL_CLOSE", "TRADE_SKILL_DATA_SOURCE_CHANGING" }) do
+                "TRADE_SKILL_SHOW", "TRADE_SKILL_CLOSE", "TRADE_SKILL_DATA_SOURCE_CHANGING",
+                "TRADE_SKILL_LIST_UPDATE" }) do
                 self:RegisterEvent(name)
             end
         elseif arg ~= "Blizzard_Professions" or not db then
