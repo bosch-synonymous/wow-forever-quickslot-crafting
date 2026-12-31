@@ -1,9 +1,13 @@
 local addon, recipes = ...
+if not recipes.prepare then
+    print("|cffffcf65Quickslot Crafting|r  Restart WoW to load Profession.lua. Your saved recipes are unchanged.")
+    return
+end
 local events = CreateFrame("Frame")
 local db, bar, page, ghost, dragging, last, hintShown, dragFailure
-local version = "0.1.4"
+local version = "0.1.7"
 local slots, hooked, pins = {}, {}, {}
-local refreshPins, lastDrop, picker
+local refreshPins, lastDrop, picker, dialog, showPicker, submitting
 
 local function message(text)
     print("|cffffcf65Quickslot Crafting|r  " .. text)
@@ -59,10 +63,12 @@ local function assigned(button)
 end
 
 local function closePicker()
-    local current = picker
+    if picker and picker.token then picker.token.picker = nil end
     picker = nil
-    if current and StackSplitFrame.owner == current.button and StackSplitFrame:IsShown() then
-        StackSplitFrame:Hide()
+    if dialog and dialog:IsShown() then
+        dialog.input:EndIncrement()
+        dialog.input:ClearFocus()
+        dialog:Hide()
     end
 end
 
@@ -91,20 +97,36 @@ local function refresh()
 end
 
 local function openRecipe(recipe)
-    if not ProfessionsUtil or not ProfessionsUtil.OpenProfessionFrameToRecipe
-        or not ProfessionsUtil.OpenProfessionFrameToRecipe(recipe.id) then
+    if not recipes.releaseProfession() then
+        message("Finish the current craft before opening another recipe.")
+        return
+    end
+    local ok, opened = pcall(ProfessionsUtil and ProfessionsUtil.OpenProfessionFrameToRecipe, recipe.id)
+    if not ok or (issecretvalue and issecretvalue(opened)) or opened ~= true then
         message("Open your profession to view " .. recipe.name .. ".")
     end
 end
 
-local function requestCraft(button, recipe, quantity)
+-- Use only player input for the load and craft. Shift-drag must stay inert.
+local function press(button, mouse)
+    button.press = nil
+    if mouse ~= "LeftButton" or IsShiftKeyDown() or InCombatLockdown() or dragging or cursorKind()
+        or C_TradeSkillUI.IsDataSourceChanging() or (editing() and not Professions.InLocalCraftingMode()) then return end
+    local recipe = assigned(button)
+    if not recipe or recipe.kind == "choose" then return end
+    if next(recipe.cost) and (recipes.count(recipe) or 0) < 1 then return end
+    button.press = recipes.prepare(recipe)
+end
+
+local function requestCraft(button, recipe, quantity, session)
     if InCombatLockdown() or dragging or cursorKind() or assigned(button) ~= recipe then return end
     if C_TradeSkillUI.IsDataSourceChanging() or (editing() and not Professions.InLocalCraftingMode()) then
-        message("Wait for your own profession to finish loading.")
+        last, lastDrop, dragFailure = {recipe = recipe, open = editing(), state = "profession unavailable or loading"}, nil, nil
+        message("Click again when your own profession has finished loading.")
         return
     end
     if recipe.kind == "choose" then
-        openRecipe(recipe)
+        message("Right-click to choose the inputs for " .. recipe.name .. ".")
         return
     end
     local count = recipes.count(recipe)
@@ -113,38 +135,43 @@ local function requestCraft(button, recipe, quantity)
         message(count and "Not enough materials in your bags." or "Bag counts are unavailable.")
         return
     end
-    if quantity ~= 1 and not recipes.canBatch(recipe) then
+    if not quantity and StackSplitFrame and StackSplitFrame:IsShown() then
+        message("Finish the open quantity selection first.")
+        return
+    end
+    session = session or recipes.prepare(recipe)
+    local loading = not recipes.ready(session)
+    if loading and (quantity or not session.token) then
+        last, lastDrop, dragFailure = session, nil, nil
+        session.state = session.error or (session.open and "Different profession. Right-click to view this recipe."
+            or "Profession not ready. Click the shortcut again.")
+        message(session.state)
+        return
+    end
+    if quantity ~= 1 and not recipes.canBatch(recipe, loading) then
         message("Batch crafting is unavailable for this recipe. Left-click to craft once.")
         return
     end
     if not quantity then
-        if not StackSplitFrame or not StackSplitFrame.OpenStackSplitFrame then
-            message("The quantity picker is unavailable.")
-            return
-        end
-        if StackSplitFrame:IsShown() then
-            message("Finish the open quantity selection first.")
-            return
-        end
-        local session = {button = button, maximum = count}
-        picker = session
-        -- Blizzard hides its picker before calling the owner's SplitStack on OK.
-        button.SplitStack = function(owner, amount)
-            if picker ~= session or owner ~= button or StackSplitFrame.owner ~= button then return end
-            picker = nil
-            if (issecretvalue and issecretvalue(amount)) or type(amount) ~= "number"
-                or amount < 1 or amount > session.maximum or amount ~= math.floor(amount) then return end
-            requestCraft(button, recipe, amount)
-        end
-        GameTooltip:Hide()
-        StackSplitFrame:OpenStackSplitFrame(count, button, "BOTTOM", "TOP")
+        session.button, session.maximum = button, count
+        showPicker(session)
         return
     end
     -- As in Blizzard's CreateInternal, an enchant without an allocated target uses
     -- CraftRecipe. The player picks the item and handles replacement prompts.
-    local attempt = { recipe = recipe, open = editing(), state = "waiting for craft start", waiting = true }
-    last, lastDrop = attempt, nil
-    if not pcall(C_TradeSkillUI.CraftRecipe, recipe.id, quantity) then
+    if InCombatLockdown() or dragging or cursorKind() or assigned(button) ~= recipe then return end
+    recipes.craftRequested(session)
+    local attempt = { recipe = recipe, skill = session.skill, open = session.open, quantity = quantity,
+        input = session.input or "shortcut", state = "waiting for craft start", waiting = true }
+    last, lastDrop, dragFailure = attempt, nil, nil
+    submitting = attempt
+    local ok = pcall(C_TradeSkillUI.CraftRecipe, recipe.id, quantity)
+    submitting = nil
+    if attempt.blocked then
+        attempt.waiting = false
+        attempt.state = "craft blocked by WoW"
+        message("WoW blocked the craft. Use /qsc for details.")
+    elseif not ok then
         attempt.waiting = false
         attempt.state = "craft request failed"
         message("Could not start " .. recipe.name .. ". Right-click to open the recipe.")
@@ -157,7 +184,7 @@ local function requestCraft(button, recipe, quantity)
                 return
             end
             attempt.state = "no craft start observed"
-            if not hintShown and not attempt.open and not editing() and assigned(button) == recipe then
+            if not hintShown and assigned(button) == recipe then
                 hintShown = true
                 message("If the craft didn't start, right-click the slot to open the recipe, then left-click again.")
             end
@@ -165,17 +192,105 @@ local function requestCraft(button, recipe, quantity)
     end
 end
 
+-- Use the profession quantity control with our own input handlers. The
+-- inventory stack-split callback runs after Blizzard hides its dialog.
+local function buildPicker()
+    local panel = CreateFrame("Frame", nil, UIParent)
+    panel:Hide()
+    panel:SetSize(206, 108)
+    panel:SetFrameStrata("DIALOG")
+    panel:SetClampedToScreen(true)
+    panel:EnableMouse(true)
+    local edge = panel:CreateTexture(nil, "BACKGROUND")
+    edge:SetAllPoints()
+    edge:SetColorTexture(0.56, 0.42, 0.22, 1)
+    local bg = panel:CreateTexture(nil, "BORDER")
+    bg:SetPoint("TOPLEFT", 1, -1)
+    bg:SetPoint("BOTTOMRIGHT", -1, 1)
+    bg:SetColorTexture(0.06, 0.045, 0.03, 1)
+    panel.title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    panel.title:SetPoint("TOP", 0, -9)
+    panel.title:SetSize(190, 16)
+    panel.limit = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    panel.limit:SetPoint("TOP", 0, -28)
+
+    local input = CreateFrame("EditBox", nil, panel, "NumericInputSpinnerTemplate")
+    panel.input = input
+    input:SetPoint("TOP", 3, -45)
+    input:SetSize(92, 20)
+    input:SetMaxLetters(10)
+    input:SetJustifyH("CENTER")
+    input:SetScript("OnEscapePressed", closePicker)
+    input:SetScript("OnArrowPressed", function(self, key)
+        if key == "UP" then self:Increment() elseif key == "DOWN" then self:Decrement() end
+    end)
+    local function refocus()
+        if picker then input:SetFocus() end
+    end
+    input.IncrementButton:HookScript("OnMouseUp", refocus)
+    input.DecrementButton:HookScript("OnMouseUp", refocus)
+    input.MouseWheelCatcher:HookScript("OnMouseWheel", refocus)
+
+    panel.craft = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    panel.craft:SetSize(90, 24)
+    panel.craft:SetPoint("BOTTOMLEFT", 10, 9)
+    panel.craft:SetText("Craft")
+    local cancel = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    cancel:SetSize(90, 24)
+    cancel:SetPoint("BOTTOMRIGHT", -10, 9)
+    cancel:SetText(CANCEL)
+    cancel:SetScript("OnClick", closePicker)
+    return panel
+end
+
+showPicker = function(session)
+    dialog = dialog or buildPicker()
+    local input = dialog.input
+    picker = session
+    if session.token then session.token.picker = dialog end
+    local function confirm(source)
+        if picker ~= session or not dialog:IsShown() or session.input then return end
+        local amount = input:GetNumber()
+        if (issecretvalue and issecretvalue(amount)) or type(amount) ~= "number"
+            or amount < 1 or amount > session.maximum or amount ~= math.floor(amount) then
+            dialog.limit:SetText("Choose 1 to " .. session.maximum)
+            input:SetFocus()
+            input:HighlightText()
+            return
+        end
+        -- Consume this confirmation once, while the player's control is still visible.
+        session.input = source == input and "Enter" or "Craft button"
+        requestCraft(session.button, session.recipe, amount, session)
+        if picker == session then closePicker() end
+    end
+    dialog.craft:SetScript("OnClick", confirm)
+    input:SetScript("OnEnterPressed", confirm)
+    dialog.title:SetText(session.recipe.name)
+    dialog.limit:SetText("Crafts available: " .. session.maximum)
+    input:SetMinMaxValues(1, session.maximum)
+    input:SetValue(1)
+    input:SetNumber(1)
+    GameTooltip:Hide()
+    dialog:ClearAllPoints()
+    dialog:SetPoint("BOTTOM", session.button, "TOP", 0, 5)
+    dialog:Show()
+    input:SetFocus()
+    input:HighlightText()
+end
+
 local function click(button, mouse)
+    local session = button.press
+    button.press = nil
     if InCombatLockdown() or dragging or cursorKind() then return end
     local recipe = assigned(button)
-    if not recipe then return end
+    if not recipe or (session and session.recipe ~= recipe) then return end
     closePicker()
     if mouse == "RightButton" then
         openRecipe(recipe)
     elseif IsShiftKeyDown() then
         requestCraft(button, recipe)
     else
-        requestCraft(button, recipe, 1)
+        requestCraft(button, recipe, 1, session)
     end
 end
 
@@ -186,7 +301,7 @@ local function tooltip(button)
     GameTooltip:SetText(recipe and recipe.name or "Quickslot Crafting")
     if recipe then
         if recipe.kind == "choose" then
-            GameTooltip:AddLine("Click to choose inputs in your profession window.")
+            GameTooltip:AddLine("Right-click to choose inputs in your profession window.")
         else
             if next(recipe.cost) then
                 GameTooltip:AddLine("Crafts from bags  " .. (recipes.count(recipe) or "?"), 1, 1, 1)
@@ -389,6 +504,7 @@ local function styleButton(b)
     b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
     b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     b:RegisterForDrag("LeftButton")
+    b:SetScript("OnMouseDown", press)
     b:SetScript("OnDragStart", dragShortcut)
     b:SetScript("OnDragStop", releaseShortcut)
     b:SetScript("OnHide", function(self)
@@ -555,8 +671,9 @@ local function command(arg)
     elseif lastDrop then
         message(version .. "  " .. lastDrop)
     elseif last then
-        message(("%s  %s (%d), crafting page %s, %s."):format(version, last.recipe.name,
-            last.recipe.id, last.open and "open" or "closed", last.state))
+        local details = last.quantity and (last.input .. " x" .. last.quantity .. ", ") or ""
+        message(("%s  %s (%d), skill %s, crafting page %s, %s%s"):format(version, last.recipe.name,
+            last.recipe.id, last.skill or "?", last.open and "open" or "closed", details, last.state))
     else
         message(version .. "  Drag a recipe to an empty Blizzard action button. /qsc bar toggles the separate recipe bar. /qsc reset resets its position.")
     end
@@ -564,6 +681,13 @@ end
 
 events:RegisterEvent("ADDON_LOADED")
 events:SetScript("OnEvent", function(self, event, arg)
+    if event == "ADDON_ACTION_BLOCKED" or event == "ADDON_ACTION_FORBIDDEN" then
+        if submitting and (not issecretvalue or not issecretvalue(arg)) and arg == addon then
+            submitting.blocked = true
+        end
+        return
+    end
+    recipes.professionEvent(event)
     if event == "ADDON_LOADED" then
         if arg == addon then
             db = recipes.load(QuickslotCraftingDB)
@@ -578,6 +702,7 @@ events:SetScript("OnEvent", function(self, event, arg)
             registerSettings()
             for _, name in ipairs({ "PLAYER_ENTERING_WORLD", "BAG_UPDATE_DELAYED",
                 "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "TRADE_SKILL_CRAFT_BEGIN",
+                "ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN",
                 "ACTIONBAR_SLOT_CHANGED", "ACTIONBAR_PAGE_CHANGED", "CURSOR_CHANGED",
                 "UPDATE_BONUS_ACTIONBAR", "UPDATE_OVERRIDE_ACTIONBAR",
                 "TRADE_SKILL_SHOW", "TRADE_SKILL_CLOSE", "TRADE_SKILL_DATA_SOURCE_CHANGING" }) do
@@ -599,7 +724,7 @@ events:SetScript("OnEvent", function(self, event, arg)
         return
     elseif event == "PLAYER_REGEN_DISABLED" or event == "TRADE_SKILL_CLOSE"
         or event == "TRADE_SKILL_DATA_SOURCE_CHANGING" then
-        closePicker()
+        if event ~= "TRADE_SKILL_DATA_SOURCE_CHANGING" or not recipes.ownsPicker(picker) then closePicker() end
         cancel()
     elseif event ~= "BAG_UPDATE_DELAYED" then
         attach()

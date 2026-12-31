@@ -113,6 +113,29 @@ function recipes.rowInfo(row)
     return info
 end
 
+local function professionID(getInfo, ...)
+    if not getInfo then return end
+    local ok, info = pcall(getInfo, ...)
+    if not ok or not readable(info) then return end
+    if integer(info.parentProfessionID, 1) then return info.parentProfessionID end
+    if integer(info.professionID, 1) then return info.professionID end
+end
+
+-- Capture the base skill while dragging. Older shortcuts only have a recipe ID.
+function recipes.profession(recipe)
+    if integer(recipe.skillLine, 1) then return recipe.skillLine end
+    if C_TradeSkillUI.GetTradeSkillLineForRecipe then
+        local ok, line, _, parent = pcall(C_TradeSkillUI.GetTradeSkillLineForRecipe, recipe.id)
+        if ok and integer(parent, 1) then return parent end
+        if ok and integer(line, 1) then return line end
+    end
+    return professionID(C_TradeSkillUI.GetProfessionInfoByRecipeID, recipe.id)
+end
+
+function recipes.activeProfession()
+    return professionID(C_TradeSkillUI.GetBaseProfessionInfo)
+end
+
 function recipes.capture(info)
     if not readable(info) or not integer(info.recipeID, 1) then return nil, "No recipe ID at drag start." end
     if not public(info.learned) or info.learned ~= true then return nil, "Choose a learned recipe." end
@@ -175,7 +198,10 @@ function recipes.capture(info)
             recipe.cost = cost
         end
     end
-    if valid(recipe) then return recipe end
+    if valid(recipe) then
+        recipe.skillLine = recipes.activeProfession() or recipes.profession(recipe)
+        return recipe
+    end
     return nil, "Incomplete recipe name, output or ingredient data."
 end
 
@@ -190,9 +216,11 @@ function recipes.count(recipe)
     return count
 end
 
-function recipes.canBatch(recipe)
+function recipes.canBatch(recipe, loading)
     if recipe.kind == "enchant" or recipe.kind == "choose" or not next(recipe.cost)
         or recipe.canCreateMultiple == false then return false end
+    -- The player can choose a quantity during loading. Check live restrictions on confirmation.
+    if loading then return true end
     -- Older shortcuts predate the batch flag. Respect an explicit live restriction
     -- when the client has recipe data, even if the shortcut was saved earlier.
     if C_TradeSkillUI.GetRecipeInfo then

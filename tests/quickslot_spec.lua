@@ -8,7 +8,7 @@ function print(text) table.insert(messages, text) end
 local methods = {}
 for name in ("SetSize SetPoint SetAllPoints SetFrameStrata SetColorTexture SetTexCoord SetHighlightTexture " ..
     "SetMovable SetClampedToScreen ClearAllPoints RegisterForDrag RegisterForClicks StartMoving " ..
-    "StopMovingOrSizing SetOwner AddLine"):gmatch("%S+") do
+    "StopMovingOrSizing SetOwner AddLine EnableMouse SetMaxLetters SetJustifyH HighlightText"):gmatch("%S+") do
     methods[name] = function() end
 end
 function methods:SetScript(key, fn) self.scripts[key] = fn end
@@ -18,7 +18,11 @@ function methods:HookScript(key, fn)
     self:SetScript(key, fn)
 end
 function methods:run(key, ...) return self.scripts[key](self, ...) end
-function methods:RegisterEvent(event) self.events[event] = true end
+function methods:RegisterEvent(event) self.events[event] = true return true end
+function methods:UnregisterEvent(event) self.events[event] = nil return true end
+function methods:IsEventRegistered(event) return self.events[event] == true end
+function methods:IsForbidden() return false end
+function methods:IsShown() return self.shown end
 function methods:SetID(id) self.id = id end
 function methods:GetID() return self.id end
 function methods:SetText(text) self.text = text end
@@ -36,8 +40,29 @@ local function frame()
 end
 function methods:CreateTexture() return frame() end
 function methods:CreateFontString() return frame() end
-function CreateFrame()
+function methods:SetNumber(n) self.number = n end
+function methods:GetNumber() return self.number end
+function methods:SetFocus() self.focus = true end
+function methods:ClearFocus() self.focus = false end
+local dialog, cancelButton
+function CreateFrame(kind, _, parent, template)
     local f = frame()
+    if template == "NumericInputSpinnerTemplate" then
+        assert(kind == "EditBox")
+        dialog = parent
+        f.IncrementButton, f.DecrementButton, f.MouseWheelCatcher = frame(), frame(), frame()
+        if NumericInputSpinnerMixin then
+            for name, fn in pairs(NumericInputSpinnerMixin) do f[name] = fn end
+        else
+            function f:SetMinMaxValues(low, high) self.min, self.max = low, high end
+            function f:SetValue(n) self:SetNumber(math.max(self.min, math.min(self.max, n))) end
+            function f:Increment() self:SetValue(self.number + 1) end
+            function f:Decrement() self:SetValue(self.number - 1) end
+            function f:EndIncrement() end
+        end
+    elseif dialog and parent == dialog and parent.craft then
+        cancelButton = f
+    end
     table.insert(frames, f)
     return f
 end
@@ -52,7 +77,20 @@ local bags, calls, opens = {[10] = 17, [20] = 4}, {}, {}
 UIParent, GameTooltip, SlashCmdList = frame(), frame(), {}
 Enum = {TradeskillRecipeType = {Item = 1, Salvage = 2, Enchant = 3, Gathering = 4},
     CraftingReagentType = {Basic = 1}}
-C_Timer = {After = function(_, cb) table.insert(timers, cb) end}
+local cleanup = {}
+C_Timer = {After = function(delay, cb) table.insert(delay == 1.5 and timers or cleanup, cb) end}
+local active, pending, cast, recasts, loads, closes, displays = nil, false, nil, 0, {}, 0, 0
+local route, observer = frame(), frame()
+for _, name in ipairs({"TRADE_SKILL_SHOW","DUEL_TO_THE_DEATH_REQUESTED","PLAYER_CAMPING",
+    "AREA_SPIRIT_HEALER_IN_RANGE"}) do route:RegisterEvent(name) end
+observer:RegisterEvent("TRADE_SKILL_SHOW")
+function GetFramesRegisteredForEvent(name)
+    assert(name == "TRADE_SKILL_SHOW")
+    return observer, route
+end
+function UnitCastingInfo() return cast end
+function UnitChannelInfo() end
+function SpellIsTargeting() return false end
 C_Item = {
     GetItemCount = function(item, bank, uses, reagents, account)
         assert(bank == false and uses == false and reagents == false and account == false)
@@ -70,13 +108,30 @@ local function info(id)
     return {recipeID = id, learned = true, disabled = false, supportsQualities = false}
 end
 C_TradeSkillUI = {
+    GetBaseProfessionInfo = function()
+        if active then return {professionID=active} end
+    end,
+    GetTradeSkillLineForRecipe = function(id) return 999, "ignored", id == 104 and 185 or 197 end,
+    GetRemainingRecasts = function() return recasts end,
+    IsTradeSkillReady = function() return active ~= nil and not pending end,
+    OpenTradeSkill = function(id)
+        table.insert(loads, id)
+        if route:IsEventRegistered("TRADE_SKILL_SHOW") then displays = displays + 1 end
+        assert(observer:IsEventRegistered("TRADE_SKILL_SHOW"))
+        active = id
+        return true
+    end,
+    CloseTradeSkill = function() active = nil closes = closes + 1 end,
     IsDataSourceChanging = function() return changing end,
     GetRecipeSchematic = function(id, recraft)
         assert(recraft == false)
         return {recipeID = id, recipeType = 1, isRecraft = false, name = "Test " .. id,
             outputItemID = id + 10, icon = 987, quantityMin = 3, reagentSlotSchematics = entries}
     end,
-    CraftRecipe = function(id, n) table.insert(calls, {id, n}) end,
+    CraftRecipe = function(id, n)
+        assert(active and not pending, "closed or loading skill cannot craft")
+        table.insert(calls, {id, n})
+    end,
 }
 Professions = {InLocalCraftingMode = function() return not foreign end,
     GetHighestLearnedRecipe = function(i) return i end}
@@ -114,7 +169,11 @@ function row:GetElementData() return self.node end
 function box:ForEachFrame(callback) callback(row, row.node) end
 page.RecipeList = {ScrollBox = box}
 page.SchematicForm = {OutputIcon = output, GetRecipeInfo = function() return info(72) end}
-ProfessionsFrame = {CraftingPage = page}
+local function professionFrame()
+    active = page.shown and 197 or nil
+    return {CraftingPage = page, IsShown = function() return page.shown end}
+end
+ProfessionsFrame = professionFrame()
 event("ADDON_LOADED", "Blizzard_Professions")
 event("TRADE_SKILL_SHOW")
 box.initialize(row)
@@ -150,7 +209,9 @@ entries[1].reagents[2] = {itemID = 82}
 drag(row, frames[6])
 check(db.slots[3].kind == "choose" and frames[6].count.text == "...", "alternatives require selection")
 frames[6]:run("OnClick", "LeftButton")
-check(table.remove(opens) == 51 and #calls == 0, "no automatic ingredient choice")
+check(#opens == 0 and #calls == 0, "no automatic ingredient choice or window")
+frames[6]:run("OnClick", "RightButton")
+check(table.remove(opens) == 51, "explicit choice opens recipe")
 shift = true
 drag(frames[6], frame())
 shift = false
@@ -180,6 +241,7 @@ check(cursor == "spell" and db.slots[1].id == 42, "native attempt leaves custom 
 alt, cursor = false, nil
 page:Hide()
 page:run("OnHide")
+active = nil
 check(bar.shown and first.shown and not frames[6].shown, "filled slots persist after close")
 bags[10] = 1
 first:run("OnClick", "LeftButton")
@@ -193,6 +255,10 @@ end
 bags[10] = 12
 event("BAG_UPDATE_DELAYED")
 check(first.count.text == "4" and not first.icon.gray, "recovery")
+check(#loads == 0, "shortages do not load a profession")
+first:run("OnMouseDown", "LeftButton")
+check(#loads == 1 and active == 197 and displays == 0 and #calls == 0, "press loads without displaying or crafting")
+check(route:IsEventRegistered("TRADE_SKILL_SHOW"), "native display handler restored immediately")
 first:run("OnClick", "LeftButton")
 check(#calls == 1 and calls[1][1] == 42 and calls[1][2] == 1, "one request with window closed")
 event("TRADE_SKILL_CRAFT_BEGIN", 42)
@@ -242,12 +308,13 @@ page:Hide()
 function box:ForEachFrame(callback) end
 page.RecipeList = {ScrollBox = box}
 page.SchematicForm = {OutputIcon = output}
-ProfessionsFrame = {CraftingPage = page}
+ProfessionsFrame = professionFrame()
 loadAddon(chunks, addon, recipes)
 events = frames[1]
 event("ADDON_LOADED", addon)
 check(frames[5].shown and frames[5].count.text == "4", "fresh load with saved recipe, closed page")
 page:Show()
+active = 197
 page:run("OnShow")
 local savedCraft = C_TradeSkillUI.CraftRecipe
 C_TradeSkillUI.CraftRecipe = function(id, count)
@@ -257,7 +324,7 @@ end
 frames[5]:run("OnClick", "LeftButton")
 check(#calls == 3 and #timers == 2, "synchronous craft start needs no timer")
 SlashCmdList.QUICKSLOTCRAFTING("")
-check(messages[#messages]:find("page open, craft start observed"), "open page diagnostic")
+check(messages[#messages]:find("page open, shortcut x1, craft start observed"), "open page diagnostic")
 
 -- Exercise the shared Blizzard entry points with synthetic recipes. Profession
 -- names are test labels only, never passed to the addon or used as a lookup.
@@ -292,9 +359,12 @@ check(frames[4].count.text == "1" and frames[5].icon.gray and frames[6].count.te
 check(recipes.load(db) == db, "mixed bar survives saved data validation")
 page:Hide()
 page:run("OnHide")
+active = nil
+db.slots[4].skillLine = nil -- Preview shortcut with only a recipe ID.
 frames[4]:run("OnClick", "LeftButton")
 frames[7]:run("OnClick", "LeftButton")
 check(calls[before+1][1] == 101 and calls[before+2][1] == 104, "closed page uses each saved recipe ID")
+check(active == 185 and displays == 0, "legacy pin resolves cooking and switches in background")
 C_TradeSkillUI.CraftRecipe = function(id, n, ...)
     assert(select("#", ...) == 0, "must not allocate a target")
     savedCraft(id, n)
@@ -305,6 +375,8 @@ local messageCount = #messages
 timers[#timers]()
 check(#messages == messageCount, "no failure hint while selecting enchant target")
 page:Show()
+active = 197
+event("TRADE_SKILL_SHOW")
 page:run("OnShow")
 local ore = ingredient(30, 9)
 ore.variableQuantities = {{reagent = {itemID = 30}, quantity = 2}}
@@ -324,7 +396,9 @@ check(calls[#calls][1] == 110, "material-free request")
 assign(2, 111, 2, nil, {}, "Salvage")
 before = #calls
 frames[5]:run("OnClick", "LeftButton")
-check(#calls == before and opens[#opens] == 111, "salvage never picks an item automatically")
+check(#calls == before and opens[#opens] ~= 111, "salvage never opens or picks an item automatically")
+frames[5]:run("OnClick", "RightButton")
+check(opens[#opens] == 111, "explicit right click opens salvage")
 assign(2, 112, 4, nil, {}, "Gathering")
 check(db.slots[2].id == 111, "gathering is not crafting")
 assign(2, 113, 1, 213, {ingredient(50, 1)}, "Quality choice")
@@ -361,7 +435,7 @@ drag(row, frames[4])
 check(#messages == previous + 1 and messages[#messages]:find("Ingredient 1 has no usable quantity"),
     "specific repeated rejection only prints once")
 SlashCmdList.QUICKSLOTCRAFTING("")
-check(messages[#messages]:find("0.1.4  Ingredient 1"), "inspect drag failure with version")
+check(messages[#messages]:find(addonVersion .. "  Ingredient 1", 1, true), "inspect drag failure with version")
 cloth.quantityRequired = 2
 drag(row, frames[4])
 C_TradeSkillUI.GetRecipeSchematic = function() error("test exception") end
@@ -391,6 +465,7 @@ bags[2589] = 2
 event("BAG_UPDATE_DELAYED")
 page:Hide()
 page:run("OnHide")
+active = nil
 before = #calls
 frames[5]:run("OnClick", "LeftButton")
 check(#calls == before+1 and calls[#calls][1] == 2963 and calls[#calls][2] == 1, "request linen recipe, not item ID")
@@ -403,7 +478,6 @@ function methods:GetSize() return 36, 36 end
 function methods:GetEffectiveScale() return self.scale or 1 end
 function methods:GetFrameLevel() return self.level or 0 end
 function methods:SetFrameLevel(level) self.level = level end
-function methods:IsShown() return self.shown end
 function methods:SetPoint(point, parent, relative, x, y)
     self.point = {point, parent, relative, x, y}
 end
@@ -419,6 +493,8 @@ UIParent.scale = 0.5
 focus, occupied = native, false
 bags[2589] = 1
 page:Show()
+active = 197
+event("TRADE_SKILL_SHOW")
 page:run("OnShow")
 before = #calls
 function GetCursorPosition() return 112, 184 end
@@ -450,6 +526,9 @@ check(#frames == 9 and pin.shown, "replace in place even with mouse over pin")
 focus = native
 page:Hide()
 page:run("OnHide")
+active = nil
+event("TRADE_SKILL_CLOSE")
+pin:run("OnMouseDown", "LeftButton")
 pin:run("OnClick", "LeftButton")
 check(#calls == before+1 and calls[#calls][1] == 2963, "pin click crafts after closing profession")
 before = #calls
@@ -506,7 +585,7 @@ page, row, box, output = frame(), frame(), frame(), frame()
 function box:ForEachFrame(callback) end
 page.RecipeList = {ScrollBox = box}
 page.SchematicForm = {OutputIcon = output, GetRecipeInfo = function() return info(2963) end}
-ProfessionsFrame = {CraftingPage = page}
+ProfessionsFrame = professionFrame()
 event("ADDON_LOADED", "Blizzard_Professions")
 occupied = true
 drag(output, native)
@@ -530,7 +609,7 @@ check(#calls == before + 1, "can craft with separate bar disabled")
 SlashCmdList.QUICKSLOTCRAFTING("bar on")
 check(frames[2].shown and frames[5].count.text == "6", "command works without settings and repaints saved recipes")
 
--- The native stack picker hides first, then calls owner:SplitStack only on OK.
+-- Inventory splitting stays independent of the addon-owned crafting dialog.
 StackSplitFrame = frame()
 StackSplitFrame:Hide()
 function StackSplitFrame:OpenStackSplitFrame(maximum, owner, anchor, anchorTo)
@@ -538,10 +617,10 @@ function StackSplitFrame:OpenStackSplitFrame(maximum, owner, anchor, anchorTo)
     self.maxStack, self.owner = maximum, owner
     self:Show()
 end
-local function confirm(n)
-    assert(StackSplitFrame.shown)
-    StackSplitFrame:Hide()
-    StackSplitFrame.owner:SplitStack(n)
+local function confirm(n, enter)
+    assert(dialog.shown)
+    dialog.input:SetNumber(n)
+    if enter then dialog.input:run("OnEnterPressed") else dialog.craft:run("OnClick", "LeftButton") end
 end
 local lines = {}
 function GameTooltip:AddLine(line) lines[#lines + 1] = line end
@@ -552,35 +631,51 @@ check(tip:find("Shift%-left%-click to choose quantity") and not tip:find("clear"
 before = #calls
 shift = true
 pin:run("OnClick", "LeftButton")
-check(StackSplitFrame.owner == pin and StackSplitFrame.maxStack == 6 and #calls == before,
+check(dialog.shown and dialog.point[2] == pin and dialog.input.max == 6 and #calls == before,
     "shift click picks number of crafts bounded by bags")
+check(not StackSplitFrame.shown and pin.SplitStack == nil and dialog.input.focus and dialog.input.number == 1,
+    "focused quantity input with no inventory callback")
+dialog.input:run("OnArrowPressed", "UP")
+check(dialog.input.number == 2, "keyboard increment")
+dialog.input:run("OnArrowPressed", "DOWN")
+check(dialog.input.number == 1, "keyboard decrement")
 shift = false
-confirm(4)
-check(#calls == before + 1 and calls[#calls][1] == 2963 and calls[#calls][2] == 4,
-    "confirmation submits a single batch")
-pin:SplitStack(4)
+confirm(2)
+check(#calls == before + 1 and calls[#calls][1] == 2963 and calls[#calls][2] == 2 and not dialog.shown,
+    "Craft requests two linen bolts once")
+dialog.craft:run("OnClick")
 check(#calls == before + 1, "ignore duplicate confirmation")
 local slot = frames[5]
 shift = true
 slot:run("OnClick", "LeftButton")
-check(StackSplitFrame.owner == slot and StackSplitFrame.shown, "separate bar also uses picker")
-confirm(3)
+check(dialog.point[2] == slot and dialog.shown, "separate bar also uses picker")
+confirm(3, true)
 check(#calls == before + 2 and calls[#calls][2] == 3, "confirm while shift held")
+SlashCmdList.QUICKSLOTCRAFTING("")
+check(messages[#messages]:find("Enter x3"), "diagnostic identifies input and quantity")
 before = #calls
 slot:run("OnClick", "LeftButton")
-local stale = slot.SplitStack
-StackSplitFrame:Hide()
+local stale = dialog.craft:GetScript("OnClick")
+cancelButton:run("OnClick")
+check(not dialog.shown and not dialog.input.focus and #calls == before, "cancel releases input without crafting")
+slot:run("OnClick", "LeftButton")
+dialog.input:run("OnEscapePressed")
+check(not dialog.shown and #calls == before, "Escape cancels")
 pin:run("OnClick", "LeftButton")
-stale(slot, 1)
-check(#calls == before and StackSplitFrame.owner == pin, "cancelled picker cannot confirm later session")
+stale(dialog.craft)
+check(#calls == before and dialog.shown and dialog.point[2] == pin, "cancelled picker cannot confirm later session")
 bags[2589] = 4
 confirm(5)
 check(#calls == before and pin.count.text == "2", "check inventory again on confirmation")
 for _, n in ipairs({0, -1, 1.5, 3, math.huge, secret, "2"}) do
     pin:run("OnClick", "LeftButton")
     confirm(n)
-    check(#calls == before, "invalid amounts rejected")
+    check(#calls == before and dialog.shown and dialog.input.focus and dialog.limit.text == "Choose 1 to 2",
+        "invalid amounts leave the field ready for correction")
 end
+confirm(2, true)
+check(#calls == before+1 and calls[#calls][2] == 2 and not dialog.shown, "corrected quantity confirms once")
+before = #calls
 pin:run("OnClick", "LeftButton")
 occupied = true
 confirm(2)
@@ -589,31 +684,31 @@ occupied = false
 slot:run("OnClick", "LeftButton")
 combat = true
 event("PLAYER_REGEN_DISABLED")
-slot:SplitStack(1)
-check(not StackSplitFrame.shown and #calls == before, "combat cancels quantity")
+dialog.input:run("OnEnterPressed")
+check(not dialog.shown and #calls == before, "combat cancels quantity")
 combat = false
 event("PLAYER_REGEN_ENABLED")
 local other = frame()
 StackSplitFrame:OpenStackSplitFrame(7, other, "BOTTOM", "TOP")
 slot:run("OnClick", "LeftButton")
-check(StackSplitFrame.shown and StackSplitFrame.owner == other, "leave another picker alone")
+check(StackSplitFrame.shown and StackSplitFrame.owner == other and not dialog.shown, "leave another picker alone")
 StackSplitFrame:Hide()
 db.slots[2].canCreateMultiple = false
 slot:run("OnClick", "LeftButton")
-check(not StackSplitFrame.shown and #calls == before, "single craft flag respected")
+check(not dialog.shown and #calls == before, "single craft flag respected")
 db.slots[2].canCreateMultiple = nil
 C_TradeSkillUI.HasNoReagentCost = function() return true end
 slot:run("OnClick", "LeftButton")
-check(not StackSplitFrame.shown and #calls == before, "no reagent cost cannot batch")
+check(not dialog.shown and #calls == before, "no reagent cost cannot batch")
 C_TradeSkillUI.HasNoReagentCost = function() return false end
 C_TradeSkillUI.GetRecipeInfo = function() return {canCreateMultiple=false} end
 slot:run("OnClick", "LeftButton")
-check(not StackSplitFrame.shown and #calls == before, "legacy shortcut respects live single craft flag")
+check(not dialog.shown and #calls == before, "legacy shortcut respects live single craft flag")
 C_TradeSkillUI.GetRecipeInfo = function() return nil end
 slot:run("OnClick", "LeftButton")
 slot:run("OnDragStart", "LeftButton")
 frames[8]:run("OnUpdate", 0.1)
-check(not StackSplitFrame.shown and frames[8].shown and not frames[8].plus.shown,
+check(not dialog.shown and frames[8].shown and not frames[8].plus.shown,
     "shift drag cancels picker and previews removal")
 event("PLAYER_REGEN_DISABLED")
 slot:run("OnDragStop")
@@ -624,4 +719,139 @@ check(db.slots[2] and #calls == before, "ordinary drag never clears")
 shift = true
 drag(slot, frame())
 check(not db.slots[2] and db.pins[37] and #calls == before, "drag off clears only source without crafting")
+
+-- The client unloads the active profession when its window closes.
+shift = false
+page:Hide()
+page:run("OnHide")
+active = nil
+event("TRADE_SKILL_CLOSE")
+bags[2589] = 12
+local function left()
+    pin:run("OnMouseDown", "LeftButton")
+    pin:run("OnClick", "LeftButton")
+end
+local priorLoads = #loads
+local priorOpens = #opens
+local oldOpen = C_TradeSkillUI.OpenTradeSkill
+local getFrames = GetFramesRegisteredForEvent
+local function expire() cleanup[#cleanup]() end
+local function noWindow()
+    return displays == 0 and #opens == priorOpens and not page.shown
+        and observer:IsEventRegistered("TRADE_SKILL_SHOW") and route:IsEventRegistered("TRADE_SKILL_SHOW")
+end
+check(db.pins[37].recipe.skillLine == 197, "save the active base profession with the recipe")
+shift = true
+pin:run("OnMouseDown", "LeftButton")
+drag(pin, pin)
+check(#loads == priorLoads and #calls == before, "shift drag never loads")
+pending = true
+left()
+event("TRADE_SKILL_DATA_SOURCE_CHANGING")
+check(dialog.shown and noWindow() and #calls == before, "picker survives its own background load")
+expire()
+check(active == 197, "picker keeps the profession available")
+pending, shift = false, false
+local normalCraft = C_TradeSkillUI.CraftRecipe
+local duringInput = false
+C_TradeSkillUI.CraftRecipe = function(id, n)
+    duringInput = dialog.shown and not StackSplitFrame.shown
+    event("ADDON_ACTION_BLOCKED", "OtherAddon")
+    normalCraft(id, n)
+end
+confirm(2)
+check(duringInput and noWindow() and #calls == before+1 and calls[#calls][1] == 2963
+    and calls[#calls][2] == 2 and not dialog.shown, "two bolts from the direct Craft button while visible")
+SlashCmdList.QUICKSLOTCRAFTING("")
+check(messages[#messages]:find("Craft button x2") and not messages[#messages]:find("blocked"), "unrelated block ignored")
+C_TradeSkillUI.CraftRecipe = normalCraft
+recasts = 1
+expire()
+check(active == 197, "never unload between casts")
+recasts, cast = 0, "Linen"
+expire()
+check(active == 197, "last cast still running")
+cast = nil
+expire()
+check(not active and noWindow(), "release only the completed hidden session")
+before = #calls
+local priorTimers, blockedCalls = #timers, 0
+C_TradeSkillUI.CraftRecipe = function()
+    blockedCalls = blockedCalls + 1
+    event("ADDON_ACTION_BLOCKED", addon)
+    return true
+end
+shift = true
+left()
+confirm(2)
+dialog.input:run("OnEnterPressed")
+SlashCmdList.QUICKSLOTCRAFTING("")
+check(messages[#messages]:find("Craft button x2, craft blocked by WoW") and noWindow(),
+    "blocked call reported even if pcall succeeds")
+check(blockedCalls == 1 and #timers == priorTimers, "no retry or misleading timeout on a block")
+shift = false
+C_TradeSkillUI.CraftRecipe = normalCraft
+expire()
+pending = true
+left()
+check(noWindow() and #calls == before and messages[#messages]:find("not ready"), "deferred readiness requests a fresh click")
+pending = false
+event("BAG_UPDATE_DELAYED")
+check(#calls == before, "new data never triggers a craft")
+priorLoads = #loads
+left()
+check(#loads == priorLoads and #calls == before+1 and noWindow(), "second click uses loaded data")
+local staleTimer = cleanup[#cleanup]
+left()
+staleTimer()
+check(active == 197 and #calls == before+2, "old cleanup cannot interrupt a newer craft")
+page:Show()
+event("TRADE_SKILL_SHOW")
+expire()
+check(page.shown and active == 197, "manual opening takes ownership")
+before = #calls
+active = 185
+left()
+check(#calls == before and active == 185 and #loads == priorLoads, "never switch an open window")
+page:Hide()
+active = nil
+event("TRADE_SKILL_CLOSE")
+GetFramesRegisteredForEvent = nil
+left()
+check(#loads == priorLoads and #calls == before and noWindow(), "no fallback show when dispatch API missing")
+GetFramesRegisteredForEvent = function() return route, observer, route end
+left()
+check(#loads == priorLoads and #calls == before and noWindow(), "refuse ambiguous dispatchers")
+GetFramesRegisteredForEvent = getFrames
+route.UnregisterEvent = function() return false end
+left()
+check(#loads == priorLoads and #calls == before and noWindow(), "registration removal refused")
+route.UnregisterEvent = nil
+C_TradeSkillUI.OpenTradeSkill = function() error("synthetic load failure") end
+left()
+check(#calls == before and noWindow(), "load exception restores event before returning")
+C_TradeSkillUI.OpenTradeSkill = function() return false end
+left()
+check(#calls == before and noWindow(), "load refusal does not craft or open")
+C_TradeSkillUI.OpenTradeSkill = oldOpen
+cast = secret
+left()
+cast = nil
+check(#loads == priorLoads and noWindow(), "restricted cast state blocks loading")
+local prof, window = Professions, ProfessionsFrame
+Professions, ProfessionsFrame = nil, nil
+local function no() return false end
+C_TradeSkillUI.IsTradeSkillLinked, C_TradeSkillUI.IsTradeSkillGuild = no, no
+C_TradeSkillUI.IsTradeSkillGuildMember, C_TradeSkillUI.IsNPCCrafting = no, no
+SpellIsTargeting = function() return nil end
+left()
+check(#calls == before+1 and noWindow(), "works before profession UI has loaded")
+expire()
+Professions, ProfessionsFrame = prof, window
+pin:run("OnMouseDown", "LeftButton")
+bags[2589] = 0
+pin:run("OnClick", "LeftButton")
+check(#calls == before+1 and noWindow(), "recheck materials after the press")
+pin:run("OnClick", "RightButton")
+check(not active and #opens == priorOpens+1 and opens[#opens] == 2963, "right click releases background and opens explicitly")
 report(checks .. " checks passed on " .. _VERSION)

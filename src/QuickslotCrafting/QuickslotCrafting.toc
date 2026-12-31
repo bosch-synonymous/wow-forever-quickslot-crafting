@@ -1,8 +1,13 @@
 ## Interface: 16001
 ## Title: Quickslot Crafting
+## Author: Synonymous_Bosch
+## X-License: MIT
+## X-Flavor: Forever
+## IconTexture: Interface\AddOns\QuickslotCrafting\Icon.tga
 ## Notes: Drag recipes onto empty action buttons. Use /qsc bar to toggle the separate recipe bar.
-## Version: 0.1.4
+## Version: 0.1.7
 ## SavedVariablesPerCharacter: QuickslotCraftingDB
 
 Recipes.lua
+Profession.lua
 Bar.lua

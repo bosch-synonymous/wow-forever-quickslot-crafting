@@ -1,0 +1,7 @@
+*.lua text eol=lf
+*.toc text eol=lf
+*.md text eol=lf
+LICENSE text eol=lf
+.pkgmeta text eol=lf
+*.tga binary
+*.png binary

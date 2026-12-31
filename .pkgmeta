@@ -1,0 +1,22 @@
+package-as: QuickslotCrafting
+enable-nolib-creation: no
+
+manual-changelog:
+  filename: CHANGELOG.md
+  markup-type: markdown
+
+ignore:
+  - AGENTS.md
+  - guidance
+  - quickslot-crafting.code-workspace
+  - README.md
+  - assets
+  - tests
+  - tools
+  - doc
+  - docs
+  - lib
+  - scratch
+
+move-folders:
+  QuickslotCrafting/src/QuickslotCrafting: QuickslotCrafting
