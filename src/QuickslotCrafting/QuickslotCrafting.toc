@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: Quickslot Crafting
+## Notes: Drag recipes onto empty action buttons. Use /qsc bar to toggle the separate recipe bar.
+## Version: 0.1.4
+## SavedVariablesPerCharacter: QuickslotCraftingDB
+
+Recipes.lua
+Bar.lua
